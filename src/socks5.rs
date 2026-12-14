@@ -266,7 +266,10 @@ where
 }
 
 /// Handles a single SOCKS5 client connection end-to-end.
-pub async fn handle_client(mut client_stream: TcpStream, client_addr: SocketAddr) -> io::Result<()> {
+pub async fn handle_client(
+    mut client_stream: TcpStream,
+    client_addr: SocketAddr,
+) -> io::Result<()> {
     let req = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
         negotiate_auth(&mut client_stream).await?;
         read_request(&mut client_stream).await
@@ -286,7 +289,10 @@ pub async fn handle_client(mut client_stream: TcpStream, client_addr: SocketAddr
             return Err(e);
         }
         Err(_) => {
-            let err = io::Error::new(io::ErrorKind::TimedOut, format!("Connect to {req} timed out"));
+            let err = io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("Connect to {req} timed out"),
+            );
             eprintln!("{err}");
             let _ = send_reply(&mut client_stream, REP_TTL_EXPIRED, UNSPECIFIED_ADDR).await;
             return Err(err);
@@ -482,7 +488,18 @@ mod tests {
             client.read_exact(&mut reply).await.unwrap();
             assert_eq!(
                 reply,
-                [0x05, REP_COMMAND_NOT_SUPPORTED, 0x00, 0x01, 0, 0, 0, 0, 0, 0]
+                [
+                    0x05,
+                    REP_COMMAND_NOT_SUPPORTED,
+                    0x00,
+                    0x01,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0
+                ]
             );
         }
     }

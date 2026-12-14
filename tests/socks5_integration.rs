@@ -8,7 +8,11 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
 /// Starts a local SOCKS5 proxy on an ephemeral localhost port.
-async fn start_proxy() -> (SocketAddr, oneshot::Sender<()>, tokio::task::JoinHandle<tokio::io::Result<()>>) {
+async fn start_proxy() -> (
+    SocketAddr,
+    oneshot::Sender<()>,
+    tokio::task::JoinHandle<tokio::io::Result<()>>,
+) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = oneshot::channel::<()>();
@@ -111,7 +115,13 @@ async fn proxy_relays_domain_connection() {
     socks5_handshake(&mut client).await;
 
     let domain = b"localhost";
-    let mut req = vec![SOCKS_VERSION, CMD_CONNECT, RSV, ATYP_DOMAIN_NAME, domain.len() as u8];
+    let mut req = vec![
+        SOCKS_VERSION,
+        CMD_CONNECT,
+        RSV,
+        ATYP_DOMAIN_NAME,
+        domain.len() as u8,
+    ];
     req.extend_from_slice(domain);
     req.extend_from_slice(&echo_addr.port().to_be_bytes());
     client.write_all(&req).await.unwrap();
@@ -243,7 +253,13 @@ async fn proxy_returns_host_unreachable_on_dns_failure() {
 
     // RFC 2606 guarantees `.invalid` never resolves.
     let domain = b"does-not-exist.invalid";
-    let mut req = vec![SOCKS_VERSION, CMD_CONNECT, RSV, ATYP_DOMAIN_NAME, domain.len() as u8];
+    let mut req = vec![
+        SOCKS_VERSION,
+        CMD_CONNECT,
+        RSV,
+        ATYP_DOMAIN_NAME,
+        domain.len() as u8,
+    ];
     req.extend_from_slice(domain);
     req.extend_from_slice(&80u16.to_be_bytes());
     client.write_all(&req).await.unwrap();

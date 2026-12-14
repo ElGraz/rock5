@@ -114,12 +114,21 @@ mod tests {
 
     #[test]
     fn get_host_str_formats_ipv4_ipv6_and_hostname() {
-        assert_eq!(Config::new("127.0.0.1", 8080).get_host_str(), "127.0.0.1:8080");
-        assert_eq!(Config::new("localhost", 1080).get_host_str(), "localhost:1080");
+        assert_eq!(
+            Config::new("127.0.0.1", 8080).get_host_str(),
+            "127.0.0.1:8080"
+        );
+        assert_eq!(
+            Config::new("localhost", 1080).get_host_str(),
+            "localhost:1080"
+        );
         assert_eq!(Config::new("::1", 1080).get_host_str(), "[::1]:1080");
         assert_eq!(Config::new("::", 9050).get_host_str(), "[::]:9050");
         assert_eq!(Config::new("[::1]", 1080).get_host_str(), "[::1]:1080");
-        assert_eq!(Config::new("  127.0.0.1  ", 1080).get_host_str(), "127.0.0.1:1080");
+        assert_eq!(
+            Config::new("  127.0.0.1  ", 1080).get_host_str(),
+            "127.0.0.1:1080"
+        );
     }
 
     #[test]
