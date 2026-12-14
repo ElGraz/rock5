@@ -1,13 +1,20 @@
 name: Release
 
 on:
+  release:
+    types: [published]
   push:
     tags:
       - "v*"
+      - "[0-9]*.[0-9]*.[0-9]*"
   workflow_dispatch:
 
 permissions:
   contents: write
+
+concurrency:
+  group: release-${{ github.event.release.tag_name || github.ref_name }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -46,9 +53,10 @@ jobs:
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
+          TAG: ${{ github.event.release.tag_name || github.ref_name }}
         run: |
           mkdir -p dist
-          ASSET="rock5-${GITHUB_REF_NAME}-${TARGET}"
+          ASSET="rock5-${TAG}-${TARGET}"
           tar -czf "dist/${ASSET}.tar.gz" -C "target/${TARGET}/release" rock5
           (cd dist && sha256sum "${ASSET}.tar.gz" > "${ASSET}.tar.gz.sha256")
 
@@ -57,9 +65,10 @@ jobs:
         shell: pwsh
         env:
           TARGET: ${{ matrix.target }}
+          TAG: ${{ github.event.release.tag_name || github.ref_name }}
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          $asset = "rock5-$env:GITHUB_REF_NAME-$env:TARGET"
+          $asset = "rock5-$env:TAG-$env:TARGET"
           Compress-Archive -Path "target\$env:TARGET\release\rock5.exe" -DestinationPath "dist\$asset.zip"
           $hash = (Get-FileHash "dist\$asset.zip" -Algorithm SHA256).Hash.ToLower()
           "$hash  $asset.zip" | Out-File -FilePath "dist\$asset.zip.sha256" -Encoding ascii -NoNewline
@@ -73,7 +82,7 @@ jobs:
   release:
     name: Publish GitHub Release
     needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'release' || startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     steps:
       - name: Download build artifacts
@@ -83,11 +92,16 @@ jobs:
           pattern: release-*
           merge-multiple: true
 
-      - name: Create GitHub Release
+      - name: Upload assets to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.release.tag_name || github.ref_name }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/* \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "$GITHUB_REF_NAME" \
-            --generate-notes
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "$TAG" \
+              --generate-notes
+          fi
