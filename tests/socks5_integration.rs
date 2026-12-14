@@ -1,0 +1,274 @@
+use rock5::socks5::{
+    self, ATYP_DOMAIN_NAME, ATYP_IPV4, ATYP_IPV6, CMD_CONNECT, NO_AUTHENTICATION_REQUIRED,
+    REP_CONNECTION_REFUSED, REP_HOST_UNREACHABLE, REP_SUCCEEDED, RSV, SOCKS_VERSION,
+};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
+
+/// Starts a local SOCKS5 proxy on an ephemeral localhost port.
+async fn start_proxy() -> (
+    SocketAddr,
+    oneshot::Sender<()>,
+    tokio::task::JoinHandle<tokio::io::Result<()>>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = oneshot::channel::<()>();
+    let handle = tokio::spawn(async move {
+        socks5::run_server(listener, async {
+            let _ = rx.await;
+        })
+        .await
+    });
+    (addr, tx, handle)
+}
+
+/// Starts a local TCP echo server on the given bind address.
+async fn start_echo_server(bind_addr: &str) -> tokio::io::Result<SocketAddr> {
+    let listener = TcpListener::bind(bind_addr).await?;
+    let addr = listener.local_addr()?;
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = stream.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    if stream.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    Ok(addr)
+}
+
+async fn socks5_handshake(stream: &mut TcpStream) {
+    stream
+        .write_all(&[SOCKS_VERSION, 0x01, NO_AUTHENTICATION_REQUIRED])
+        .await
+        .unwrap();
+    let mut resp = [0u8; 2];
+    stream.read_exact(&mut resp).await.unwrap();
+    assert_eq!(resp, [SOCKS_VERSION, NO_AUTHENTICATION_REQUIRED]);
+}
+
+async fn read_socks5_reply(stream: &mut TcpStream) -> (u8, Vec<u8>, u16) {
+    let mut header = [0u8; 4];
+    stream.read_exact(&mut header).await.unwrap();
+    assert_eq!(header[0], SOCKS_VERSION);
+    assert_eq!(header[2], RSV);
+
+    let addr_len = match header[3] {
+        ATYP_IPV4 => 4,
+        ATYP_IPV6 => 16,
+        other => panic!("unexpected reply ATYP: {other}"),
+    };
+    let mut addr = vec![0u8; addr_len];
+    stream.read_exact(&mut addr).await.unwrap();
+
+    let mut port_buf = [0u8; 2];
+    stream.read_exact(&mut port_buf).await.unwrap();
+    let port = u16::from_be_bytes(port_buf);
+
+    (header[1], addr, port)
+}
+
+#[tokio::test]
+async fn proxy_relays_ipv4_connection() {
+    let (proxy_addr, shutdown_tx, proxy_handle) = start_proxy().await;
+    let echo_addr = start_echo_server("127.0.0.1:0").await.unwrap();
+
+    let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+    socks5_handshake(&mut client).await;
+
+    let mut req = vec![SOCKS_VERSION, CMD_CONNECT, RSV, ATYP_IPV4];
+    req.extend_from_slice(&Ipv4Addr::LOCALHOST.octets());
+    req.extend_from_slice(&echo_addr.port().to_be_bytes());
+    client.write_all(&req).await.unwrap();
+
+    let (rep, _bnd_addr, bnd_port) = read_socks5_reply(&mut client).await;
+    assert_eq!(rep, REP_SUCCEEDED);
+    assert_ne!(bnd_port, 0);
+
+    let payload = b"hello through rock5 ipv4!";
+    client.write_all(payload).await.unwrap();
+    let mut echoed = vec![0u8; payload.len()];
+    client.read_exact(&mut echoed).await.unwrap();
+    assert_eq!(&echoed, payload);
+
+    drop(client);
+    let _ = shutdown_tx.send(());
+    proxy_handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn proxy_relays_domain_connection() {
+    let (proxy_addr, shutdown_tx, proxy_handle) = start_proxy().await;
+    let echo_addr = start_echo_server("127.0.0.1:0").await.unwrap();
+
+    let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+    socks5_handshake(&mut client).await;
+
+    let domain = b"localhost";
+    let mut req = vec![
+        SOCKS_VERSION,
+        CMD_CONNECT,
+        RSV,
+        ATYP_DOMAIN_NAME,
+        domain.len() as u8,
+    ];
+    req.extend_from_slice(domain);
+    req.extend_from_slice(&echo_addr.port().to_be_bytes());
+    client.write_all(&req).await.unwrap();
+
+    let (rep, _bnd_addr, _bnd_port) = read_socks5_reply(&mut client).await;
+    assert_eq!(rep, REP_SUCCEEDED);
+
+    let payload = b"hello via domain lookup!";
+    client.write_all(payload).await.unwrap();
+    let mut echoed = vec![0u8; payload.len()];
+    client.read_exact(&mut echoed).await.unwrap();
+    assert_eq!(&echoed, payload);
+
+    drop(client);
+    let _ = shutdown_tx.send(());
+    proxy_handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn proxy_relays_ipv6_connection() {
+    let echo_addr = match start_echo_server("[::1]:0").await {
+        Ok(addr) => addr,
+        Err(_) => return, // Skip if IPv6 loopback is disabled in test environment
+    };
+    let (proxy_addr, shutdown_tx, proxy_handle) = start_proxy().await;
+
+    let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+    socks5_handshake(&mut client).await;
+
+    let mut req = vec![SOCKS_VERSION, CMD_CONNECT, RSV, ATYP_IPV6];
+    req.extend_from_slice(&Ipv6Addr::LOCALHOST.octets());
+    req.extend_from_slice(&echo_addr.port().to_be_bytes());
+    client.write_all(&req).await.unwrap();
+
+    let (rep, bnd_addr, bnd_port) = read_socks5_reply(&mut client).await;
+    assert_eq!(rep, REP_SUCCEEDED);
+    assert_eq!(bnd_addr.len(), 16);
+    assert_ne!(bnd_port, 0);
+
+    let payload = b"hello through rock5 ipv6!";
+    client.write_all(payload).await.unwrap();
+    let mut echoed = vec![0u8; payload.len()];
+    client.read_exact(&mut echoed).await.unwrap();
+    assert_eq!(&echoed, payload);
+
+    drop(client);
+    let _ = shutdown_tx.send(());
+    proxy_handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn proxy_relays_large_payload_and_concurrent_clients() {
+    let (proxy_addr, shutdown_tx, proxy_handle) = start_proxy().await;
+    let echo_addr = start_echo_server("127.0.0.1:0").await.unwrap();
+
+    let mut tasks = Vec::new();
+    for client_id in 0u8..8 {
+        tasks.push(tokio::spawn(async move {
+            let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+            socks5_handshake(&mut client).await;
+
+            let mut req = vec![SOCKS_VERSION, CMD_CONNECT, RSV, ATYP_IPV4];
+            req.extend_from_slice(&Ipv4Addr::LOCALHOST.octets());
+            req.extend_from_slice(&echo_addr.port().to_be_bytes());
+            client.write_all(&req).await.unwrap();
+
+            let (rep, _, _) = read_socks5_reply(&mut client).await;
+            assert_eq!(rep, REP_SUCCEEDED);
+
+            let payload: Vec<u8> = (0..65_536)
+                .map(|i| (i as u8).wrapping_add(client_id))
+                .collect();
+            let mut reader_payload = vec![0u8; payload.len()];
+
+            let (mut rd, mut wr) = client.split();
+            let write_fut = async {
+                wr.write_all(&payload).await.unwrap();
+                wr.shutdown().await.unwrap();
+            };
+            let read_fut = async {
+                rd.read_exact(&mut reader_payload).await.unwrap();
+            };
+            tokio::join!(write_fut, read_fut);
+
+            assert_eq!(reader_payload, payload);
+        }));
+    }
+
+    for task in tasks {
+        task.await.unwrap();
+    }
+
+    let _ = shutdown_tx.send(());
+    proxy_handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn proxy_returns_connection_refused_with_unspecified_bind_addr() {
+    let (proxy_addr, shutdown_tx, proxy_handle) = start_proxy().await;
+
+    // Bind and immediately drop a listener to get an unused port that refuses connections.
+    let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_port = closed_listener.local_addr().unwrap().port();
+    drop(closed_listener);
+
+    let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+    socks5_handshake(&mut client).await;
+
+    let mut req = vec![SOCKS_VERSION, CMD_CONNECT, RSV, ATYP_IPV4];
+    req.extend_from_slice(&Ipv4Addr::LOCALHOST.octets());
+    req.extend_from_slice(&closed_port.to_be_bytes());
+    client.write_all(&req).await.unwrap();
+
+    let (rep, bnd_addr, bnd_port) = read_socks5_reply(&mut client).await;
+    assert_eq!(rep, REP_CONNECTION_REFUSED);
+    assert_eq!(bnd_addr, vec![0, 0, 0, 0]);
+    assert_eq!(bnd_port, 0);
+
+    let _ = shutdown_tx.send(());
+    proxy_handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn proxy_returns_host_unreachable_on_dns_failure() {
+    let (proxy_addr, shutdown_tx, proxy_handle) = start_proxy().await;
+
+    let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+    socks5_handshake(&mut client).await;
+
+    // RFC 2606 guarantees `.invalid` never resolves.
+    let domain = b"does-not-exist.invalid";
+    let mut req = vec![
+        SOCKS_VERSION,
+        CMD_CONNECT,
+        RSV,
+        ATYP_DOMAIN_NAME,
+        domain.len() as u8,
+    ];
+    req.extend_from_slice(domain);
+    req.extend_from_slice(&80u16.to_be_bytes());
+    client.write_all(&req).await.unwrap();
+
+    let (rep, bnd_addr, bnd_port) = read_socks5_reply(&mut client).await;
+    assert_eq!(rep, REP_HOST_UNREACHABLE);
+    assert_eq!(bnd_addr, vec![0, 0, 0, 0]);
+    assert_eq!(bnd_port, 0);
+
+    let _ = shutdown_tx.send(());
+    proxy_handle.await.unwrap().unwrap();
+}
