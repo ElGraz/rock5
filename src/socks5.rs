@@ -2,15 +2,22 @@ use bytes::{BufMut, BytesMut};
 use std::fmt;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{self, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 pub const SOCKS_VERSION: u8 = 0x05;
 pub const NO_AUTHENTICATION_REQUIRED: u8 = 0x00;
+pub const USERNAME_PASSWORD_AUTH: u8 = 0x02;
 pub const NO_ACCEPTABLE_METHODS: u8 = 0xFF;
 pub const CMD_CONNECT: u8 = 0x01;
 pub const RSV: u8 = 0x00;
+
+// Username/Password subnegotiation constants (RFC 1929)
+pub const AUTH_SUBNEG_VERSION: u8 = 0x01;
+pub const AUTH_STATUS_SUCCESS: u8 = 0x00;
+pub const AUTH_STATUS_FAILURE: u8 = 0x01;
 
 // Address Type constants (RFC 1928 Section 5)
 pub const ATYP_IPV4: u8 = 0x01;
@@ -61,8 +68,140 @@ impl fmt::Display for Socks5Request {
     }
 }
 
-/// Stage 1: Method Selection (RFC 1928 Section 3)
+/// Username/password credentials for RFC 1929 (`0x02`) authentication.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Credentials {
+    pub username: String,
+    pub password: String,
+}
+
+impl fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Credentials")
+            .field("username", &self.username)
+            .field("password", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Credentials {
+    pub fn new(username: impl Into<String>, password: impl Into<String>) -> Self {
+        Self {
+            username: username.into(),
+            password: password.into(),
+        }
+    }
+
+    pub fn verify(&self, username: &[u8], password: &[u8]) -> bool {
+        let user_ok = ct_eq(self.username.as_bytes(), username);
+        let pass_ok = ct_eq(self.password.as_bytes(), password);
+        user_ok & pass_ok
+    }
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = a.len() ^ b.len();
+    for i in 0..a.len().max(b.len()) {
+        let ab = a.get(i).copied().unwrap_or(0);
+        let bb = b.get(i).copied().unwrap_or(0);
+        diff |= (ab ^ bb) as usize;
+    }
+    diff == 0
+}
+
+/// RFC 1929 username/password authentication subnegotiation.
+pub async fn authenticate_user_pass<S>(stream: &mut S, creds: &Credentials) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    // +----+------+----------+------+----------+
+    // |VER | ULEN |  UNAME   | PLEN |  PASSWD  |
+    // +----+------+----------+------+----------+
+    // | 1  |  1   | 1 to 255 |  1   | 1 to 255 |
+    // +----+------+----------+------+----------+
+    let mut ver_and_ulen = [0u8; 2];
+    stream.read_exact(&mut ver_and_ulen).await?;
+
+    if ver_and_ulen[0] != AUTH_SUBNEG_VERSION {
+        stream
+            .write_all(&[AUTH_SUBNEG_VERSION, AUTH_STATUS_FAILURE])
+            .await?;
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "Unsupported auth subnegotiation version: {}",
+                ver_and_ulen[0]
+            ),
+        ));
+    }
+
+    let ulen = ver_and_ulen[1] as usize;
+    if ulen == 0 {
+        stream
+            .write_all(&[AUTH_SUBNEG_VERSION, AUTH_STATUS_FAILURE])
+            .await?;
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Empty username in auth request",
+        ));
+    }
+
+    let mut username = vec![0u8; ulen];
+    stream.read_exact(&mut username).await?;
+
+    let mut plen_buf = [0u8; 1];
+    stream.read_exact(&mut plen_buf).await?;
+    let plen = plen_buf[0] as usize;
+    if plen == 0 {
+        stream
+            .write_all(&[AUTH_SUBNEG_VERSION, AUTH_STATUS_FAILURE])
+            .await?;
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Empty password in auth request",
+        ));
+    }
+
+    let mut password = vec![0u8; plen];
+    stream.read_exact(&mut password).await?;
+
+    // +----+--------+
+    // |VER | STATUS |
+    // +----+--------+
+    // | 1  |   1    |
+    // +----+--------+
+    if creds.verify(&username, &password) {
+        stream
+            .write_all(&[AUTH_SUBNEG_VERSION, AUTH_STATUS_SUCCESS])
+            .await?;
+        Ok(())
+    } else {
+        stream
+            .write_all(&[AUTH_SUBNEG_VERSION, AUTH_STATUS_FAILURE])
+            .await?;
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Invalid username or password",
+        ))
+    }
+}
+
+/// Stage 1: Method Selection (RFC 1928 Section 3) using no authentication (`0x00`).
 pub async fn negotiate_auth<S>(stream: &mut S) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    negotiate_auth_with_creds(stream, None).await
+}
+
+/// Stage 1: Method Selection (RFC 1928 Section 3) with optional RFC 1929 (`0x02`) auth.
+///
+/// When `creds` is `Some`, only username/password authentication (`0x02`) is accepted.
+/// When `creds` is `None`, only no-authentication (`0x00`) is accepted.
+pub async fn negotiate_auth_with_creds<S>(
+    stream: &mut S,
+    creds: Option<&Credentials>,
+) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -92,20 +231,37 @@ where
     let mut methods_buf = vec![0u8; nmethods];
     stream.read_exact(&mut methods_buf).await?;
 
-    if !methods_buf.contains(&NO_AUTHENTICATION_REQUIRED) {
-        stream
-            .write_all(&[SOCKS_VERSION, NO_ACCEPTABLE_METHODS])
-            .await?;
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "No supported authentication method",
-        ));
-    }
+    if let Some(expected_creds) = creds {
+        if !methods_buf.contains(&USERNAME_PASSWORD_AUTH) {
+            stream
+                .write_all(&[SOCKS_VERSION, NO_ACCEPTABLE_METHODS])
+                .await?;
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Client does not support username/password authentication",
+            ));
+        }
 
-    stream
-        .write_all(&[SOCKS_VERSION, NO_AUTHENTICATION_REQUIRED])
-        .await?;
-    Ok(())
+        stream
+            .write_all(&[SOCKS_VERSION, USERNAME_PASSWORD_AUTH])
+            .await?;
+        authenticate_user_pass(stream, expected_creds).await
+    } else {
+        if !methods_buf.contains(&NO_AUTHENTICATION_REQUIRED) {
+            stream
+                .write_all(&[SOCKS_VERSION, NO_ACCEPTABLE_METHODS])
+                .await?;
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "No supported authentication method",
+            ));
+        }
+
+        stream
+            .write_all(&[SOCKS_VERSION, NO_AUTHENTICATION_REQUIRED])
+            .await?;
+        Ok(())
+    }
 }
 
 /// Stage 2: Connection Request (RFC 1928 Section 4)
@@ -265,13 +421,19 @@ where
     Ok(())
 }
 
-/// Handles a single SOCKS5 client connection end-to-end.
-pub async fn handle_client(
+/// Handles a single SOCKS5 client connection end-to-end with no authentication.
+pub async fn handle_client(client_stream: TcpStream, client_addr: SocketAddr) -> io::Result<()> {
+    handle_client_with_auth(client_stream, client_addr, None).await
+}
+
+/// Handles a single SOCKS5 client connection end-to-end with optional RFC 1929 auth.
+pub async fn handle_client_with_auth(
     mut client_stream: TcpStream,
     client_addr: SocketAddr,
+    creds: Option<&Credentials>,
 ) -> io::Result<()> {
     let req = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
-        negotiate_auth(&mut client_stream).await?;
+        negotiate_auth_with_creds(&mut client_stream, creds).await?;
         read_request(&mut client_stream).await
     })
     .await
@@ -317,8 +479,20 @@ pub async fn handle_client(
     Ok(())
 }
 
-/// Runs the SOCKS5 accept loop until the `shutdown` future resolves.
+/// Runs the SOCKS5 accept loop with no authentication until `shutdown` resolves.
 pub async fn run_server<F>(listener: TcpListener, shutdown: F) -> io::Result<()>
+where
+    F: Future<Output = ()>,
+{
+    run_server_with_auth(listener, None, shutdown).await
+}
+
+/// Runs the SOCKS5 accept loop with optional RFC 1929 auth until `shutdown` resolves.
+pub async fn run_server_with_auth<F>(
+    listener: TcpListener,
+    creds: Option<Arc<Credentials>>,
+    shutdown: F,
+) -> io::Result<()>
 where
     F: Future<Output = ()>,
 {
@@ -334,8 +508,15 @@ where
                 match accept_res {
                     Ok((client_stream, client_addr)) => {
                         println!(" -> Accepted connection from: {client_addr}");
+                        let creds = creds.clone();
                         tokio::spawn(async move {
-                            if let Err(e) = handle_client(client_stream, client_addr).await {
+                            if let Err(e) = handle_client_with_auth(
+                                client_stream,
+                                client_addr,
+                                creds.as_deref(),
+                            )
+                            .await
+                            {
                                 eprintln!("Error handling client {client_addr}: {e}");
                             }
                         });
@@ -606,5 +787,141 @@ mod tests {
             io_error_to_reply_code(&io::Error::from(io::ErrorKind::Other)),
             REP_GENERAL_FAILURE
         );
+    }
+
+    #[test]
+    fn credentials_debug_redacts_password() {
+        let creds = Credentials::new("alice", "super-secret");
+        let debug_str = format!("{creds:?}");
+        assert!(debug_str.contains("alice"));
+        assert!(!debug_str.contains("super-secret"));
+        assert!(debug_str.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn credentials_verify_matches_exact_bytes() {
+        let creds = Credentials::new("alice", "secret");
+        assert!(creds.verify(b"alice", b"secret"));
+        assert!(!creds.verify(b"alice", b"secreT"));
+        assert!(!creds.verify(b"alice", b"secre"));
+        assert!(!creds.verify(b"alice", b"secret2"));
+        assert!(!creds.verify(b"bob", b"secret"));
+        assert!(!creds.verify(b"alic", b"secret"));
+    }
+
+    fn build_auth_packet(ver: u8, user: &[u8], pass: &[u8]) -> Vec<u8> {
+        let mut msg = vec![ver, user.len() as u8];
+        msg.extend_from_slice(user);
+        msg.push(pass.len() as u8);
+        msg.extend_from_slice(pass);
+        msg
+    }
+
+    #[tokio::test]
+    async fn negotiate_auth_with_creds_accepts_valid_credentials() {
+        let creds = Credentials::new("alice", "secret");
+        let (mut client, mut server) = io::duplex(128);
+
+        client
+            .write_all(&[
+                SOCKS_VERSION,
+                0x02,
+                NO_AUTHENTICATION_REQUIRED,
+                USERNAME_PASSWORD_AUTH,
+            ])
+            .await
+            .unwrap();
+        let auth_pkt = build_auth_packet(AUTH_SUBNEG_VERSION, b"alice", b"secret");
+        client.write_all(&auth_pkt).await.unwrap();
+
+        negotiate_auth_with_creds(&mut server, Some(&creds))
+            .await
+            .unwrap();
+
+        let mut method_resp = [0u8; 2];
+        client.read_exact(&mut method_resp).await.unwrap();
+        assert_eq!(method_resp, [SOCKS_VERSION, USERNAME_PASSWORD_AUTH]);
+
+        let mut auth_resp = [0u8; 2];
+        client.read_exact(&mut auth_resp).await.unwrap();
+        assert_eq!(auth_resp, [AUTH_SUBNEG_VERSION, AUTH_STATUS_SUCCESS]);
+    }
+
+    #[tokio::test]
+    async fn negotiate_auth_with_creds_rejects_wrong_password_or_username() {
+        let creds = Credentials::new("alice", "secret");
+        for (user, pass) in [
+            (&b"alice"[..], &b"wrong"[..]),
+            (&b"bob"[..], &b"secret"[..]),
+        ] {
+            let (mut client, mut server) = io::duplex(128);
+            client
+                .write_all(&[SOCKS_VERSION, 0x01, USERNAME_PASSWORD_AUTH])
+                .await
+                .unwrap();
+            client
+                .write_all(&build_auth_packet(AUTH_SUBNEG_VERSION, user, pass))
+                .await
+                .unwrap();
+
+            let err = negotiate_auth_with_creds(&mut server, Some(&creds))
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+            let mut resp = [0u8; 4];
+            client.read_exact(&mut resp).await.unwrap();
+            assert_eq!(
+                resp,
+                [
+                    SOCKS_VERSION,
+                    USERNAME_PASSWORD_AUTH,
+                    AUTH_SUBNEG_VERSION,
+                    AUTH_STATUS_FAILURE
+                ]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn negotiate_auth_with_creds_rejects_client_without_user_pass_method() {
+        let creds = Credentials::new("alice", "secret");
+        let (mut client, mut server) = io::duplex(64);
+        client
+            .write_all(&[SOCKS_VERSION, 0x01, NO_AUTHENTICATION_REQUIRED])
+            .await
+            .unwrap();
+
+        let err = negotiate_auth_with_creds(&mut server, Some(&creds))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+
+        let mut resp = [0u8; 2];
+        client.read_exact(&mut resp).await.unwrap();
+        assert_eq!(resp, [SOCKS_VERSION, NO_ACCEPTABLE_METHODS]);
+    }
+
+    #[tokio::test]
+    async fn authenticate_user_pass_rejects_invalid_version_and_empty_fields() {
+        let creds = Credentials::new("alice", "secret");
+
+        for packet in [
+            build_auth_packet(0x02, b"alice", b"secret"),
+            build_auth_packet(AUTH_SUBNEG_VERSION, b"", b"secret"),
+            build_auth_packet(AUTH_SUBNEG_VERSION, b"alice", b""),
+        ] {
+            let (mut client, mut server) = io::duplex(64);
+            client.write_all(&packet).await.unwrap();
+
+            let err = authenticate_user_pass(&mut server, &creds)
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+            let mut resp = [0u8; 2];
+            client.read_exact(&mut resp).await.unwrap();
+            assert_eq!(resp, [AUTH_SUBNEG_VERSION, AUTH_STATUS_FAILURE]);
+        }
     }
 }

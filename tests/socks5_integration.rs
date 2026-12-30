@@ -1,8 +1,11 @@
 use rock5::socks5::{
-    self, ATYP_DOMAIN_NAME, ATYP_IPV4, ATYP_IPV6, CMD_CONNECT, NO_AUTHENTICATION_REQUIRED,
-    REP_CONNECTION_REFUSED, REP_HOST_UNREACHABLE, REP_SUCCEEDED, RSV, SOCKS_VERSION,
+    self, ATYP_DOMAIN_NAME, ATYP_IPV4, ATYP_IPV6, AUTH_STATUS_FAILURE, AUTH_STATUS_SUCCESS,
+    AUTH_SUBNEG_VERSION, CMD_CONNECT, Credentials, NO_ACCEPTABLE_METHODS,
+    NO_AUTHENTICATION_REQUIRED, REP_CONNECTION_REFUSED, REP_HOST_UNREACHABLE, REP_SUCCEEDED, RSV,
+    SOCKS_VERSION, USERNAME_PASSWORD_AUTH,
 };
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
@@ -269,6 +272,99 @@ async fn proxy_returns_host_unreachable_on_dns_failure() {
     assert_eq!(bnd_addr, vec![0, 0, 0, 0]);
     assert_eq!(bnd_port, 0);
 
+    let _ = shutdown_tx.send(());
+    proxy_handle.await.unwrap().unwrap();
+}
+
+async fn start_proxy_with_auth(
+    creds: Credentials,
+) -> (
+    SocketAddr,
+    oneshot::Sender<()>,
+    tokio::task::JoinHandle<tokio::io::Result<()>>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = oneshot::channel::<()>();
+    let handle = tokio::spawn(async move {
+        socks5::run_server_with_auth(listener, Some(Arc::new(creds)), async {
+            let _ = rx.await;
+        })
+        .await
+    });
+    (addr, tx, handle)
+}
+
+#[tokio::test]
+async fn proxy_with_user_pass_auth_relays_traffic_and_rejects_bad_auth() {
+    let (proxy_addr, shutdown_tx, proxy_handle) =
+        start_proxy_with_auth(Credentials::new("alice", "s3cr3t")).await;
+    let echo_addr = start_echo_server("127.0.0.1:0").await.unwrap();
+
+    // 1. Client offering only no-auth (0x00) is rejected with 0xFF.
+    let mut no_auth_client = TcpStream::connect(proxy_addr).await.unwrap();
+    no_auth_client
+        .write_all(&[SOCKS_VERSION, 0x01, NO_AUTHENTICATION_REQUIRED])
+        .await
+        .unwrap();
+    let mut resp = [0u8; 2];
+    no_auth_client.read_exact(&mut resp).await.unwrap();
+    assert_eq!(resp, [SOCKS_VERSION, NO_ACCEPTABLE_METHODS]);
+
+    // 2. Client with wrong password receives AUTH_STATUS_FAILURE (0x01).
+    let mut bad_client = TcpStream::connect(proxy_addr).await.unwrap();
+    bad_client
+        .write_all(&[SOCKS_VERSION, 0x01, USERNAME_PASSWORD_AUTH])
+        .await
+        .unwrap();
+    bad_client.read_exact(&mut resp).await.unwrap();
+    assert_eq!(resp, [SOCKS_VERSION, USERNAME_PASSWORD_AUTH]);
+    let mut bad_auth = vec![AUTH_SUBNEG_VERSION, 5];
+    bad_auth.extend_from_slice(b"alice");
+    bad_auth.push(5);
+    bad_auth.extend_from_slice(b"wrong");
+    bad_client.write_all(&bad_auth).await.unwrap();
+    bad_client.read_exact(&mut resp).await.unwrap();
+    assert_eq!(resp, [AUTH_SUBNEG_VERSION, AUTH_STATUS_FAILURE]);
+
+    // 3. Client with valid credentials succeeds and relays traffic.
+    let mut ok_client = TcpStream::connect(proxy_addr).await.unwrap();
+    ok_client
+        .write_all(&[
+            SOCKS_VERSION,
+            0x02,
+            NO_AUTHENTICATION_REQUIRED,
+            USERNAME_PASSWORD_AUTH,
+        ])
+        .await
+        .unwrap();
+    ok_client.read_exact(&mut resp).await.unwrap();
+    assert_eq!(resp, [SOCKS_VERSION, USERNAME_PASSWORD_AUTH]);
+
+    let mut auth = vec![AUTH_SUBNEG_VERSION, 5];
+    auth.extend_from_slice(b"alice");
+    auth.push(6);
+    auth.extend_from_slice(b"s3cr3t");
+    ok_client.write_all(&auth).await.unwrap();
+    ok_client.read_exact(&mut resp).await.unwrap();
+    assert_eq!(resp, [AUTH_SUBNEG_VERSION, AUTH_STATUS_SUCCESS]);
+
+    let mut req = vec![SOCKS_VERSION, CMD_CONNECT, RSV, ATYP_IPV4];
+    req.extend_from_slice(&Ipv4Addr::LOCALHOST.octets());
+    req.extend_from_slice(&echo_addr.port().to_be_bytes());
+    ok_client.write_all(&req).await.unwrap();
+
+    let (rep, _bnd_addr, bnd_port) = read_socks5_reply(&mut ok_client).await;
+    assert_eq!(rep, REP_SUCCEEDED);
+    assert_ne!(bnd_port, 0);
+
+    let payload = b"authenticated echo payload!";
+    ok_client.write_all(payload).await.unwrap();
+    let mut echoed = vec![0u8; payload.len()];
+    ok_client.read_exact(&mut echoed).await.unwrap();
+    assert_eq!(&echoed, payload);
+
+    drop(ok_client);
     let _ = shutdown_tx.send(());
     proxy_handle.await.unwrap().unwrap();
 }
