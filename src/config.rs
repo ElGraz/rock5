@@ -8,6 +8,11 @@ const MAIN_CFG: &str = "config";
 
 pub const DEFAULT_HOST: &str = "0.0.0.0";
 pub const DEFAULT_PORT: u16 = 1080;
+pub const DEFAULT_MAX_CONNECTIONS: usize = 1024;
+pub const DEFAULT_HANDSHAKE_TIMEOUT_SECS: u64 = 30;
+pub const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 30;
+pub const DEFAULT_CONNECT_ATTEMPT_TIMEOUT_SECS: u64 = 10;
+pub const DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECS: u64 = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -15,6 +20,11 @@ pub struct Config {
     pub port: u16,
     pub username: Option<String>,
     pub password: Option<String>,
+    pub max_connections: usize,
+    pub handshake_timeout_secs: u64,
+    pub connect_timeout_secs: u64,
+    pub connect_attempt_timeout_secs: u64,
+    pub shutdown_drain_timeout_secs: u64,
 }
 
 impl Default for Config {
@@ -24,8 +34,51 @@ impl Default for Config {
             port: DEFAULT_PORT,
             username: None,
             password: None,
+            max_connections: DEFAULT_MAX_CONNECTIONS,
+            handshake_timeout_secs: DEFAULT_HANDSHAKE_TIMEOUT_SECS,
+            connect_timeout_secs: DEFAULT_CONNECT_TIMEOUT_SECS,
+            connect_attempt_timeout_secs: DEFAULT_CONNECT_ATTEMPT_TIMEOUT_SECS,
+            shutdown_drain_timeout_secs: DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECS,
         }
     }
+}
+
+fn parse_positive_usize(
+    section_val: Option<&Option<String>>,
+    key: &str,
+) -> Result<Option<usize>, String> {
+    if let Some(Some(raw)) = section_val {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let val = trimmed
+                .parse::<usize>()
+                .map_err(|e| format!("invalid {key} in config: '{trimmed}' ({e})"))?;
+            if val == 0 {
+                return Err(format!("invalid {key} in config: must be greater than 0"));
+            }
+            return Ok(Some(val));
+        }
+    }
+    Ok(None)
+}
+
+fn parse_positive_u64(
+    section_val: Option<&Option<String>>,
+    key: &str,
+) -> Result<Option<u64>, String> {
+    if let Some(Some(raw)) = section_val {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let val = trimmed
+                .parse::<u64>()
+                .map_err(|e| format!("invalid {key} in config: '{trimmed}' ({e})"))?;
+            if val == 0 {
+                return Err(format!("invalid {key} in config: must be greater than 0"));
+            }
+            return Ok(Some(val));
+        }
+    }
+    Ok(None)
 }
 
 impl Config {
@@ -33,8 +86,7 @@ impl Config {
         Self {
             host: host.into(),
             port,
-            username: None,
-            password: None,
+            ..Self::default()
         }
     }
 
@@ -89,11 +141,39 @@ impl Config {
                 }
             }
 
-            if let Some(Some(pwstr)) = section.get("password") {
-                let trimmed = pwstr.trim();
-                if !trimmed.is_empty() {
-                    cfg.password = Some(trimmed.to_string());
-                }
+            if let Some(Some(pwstr)) = section.get("password")
+                && !pwstr.is_empty()
+            {
+                cfg.password = Some(pwstr.to_string());
+            }
+
+            if let Some(val) =
+                parse_positive_usize(section.get("max_connections"), "max_connections")?
+            {
+                cfg.max_connections = val;
+            }
+            if let Some(val) = parse_positive_u64(
+                section.get("handshake_timeout_secs"),
+                "handshake_timeout_secs",
+            )? {
+                cfg.handshake_timeout_secs = val;
+            }
+            if let Some(val) =
+                parse_positive_u64(section.get("connect_timeout_secs"), "connect_timeout_secs")?
+            {
+                cfg.connect_timeout_secs = val;
+            }
+            if let Some(val) = parse_positive_u64(
+                section.get("connect_attempt_timeout_secs"),
+                "connect_attempt_timeout_secs",
+            )? {
+                cfg.connect_attempt_timeout_secs = val;
+            }
+            if let Some(val) = parse_positive_u64(
+                section.get("shutdown_drain_timeout_secs"),
+                "shutdown_drain_timeout_secs",
+            )? {
+                cfg.shutdown_drain_timeout_secs = val;
             }
         }
 
@@ -262,5 +342,41 @@ mod tests {
         let ini_pass = format!("[config]\nusername = ok\npassword = {long_val}\n");
         let err = Config::from_ini_str(&ini_pass).unwrap_err();
         assert!(err.contains("255"));
+    }
+
+    #[test]
+    fn from_ini_str_parses_limits_and_timeouts() {
+        let ini = "[config]\n\
+            max_connections = 256\n\
+            handshake_timeout_secs = 15\n\
+            connect_timeout_secs = 20\n\
+            connect_attempt_timeout_secs = 5\n\
+            shutdown_drain_timeout_secs = 3\n";
+        let cfg = Config::from_ini_str(ini).unwrap();
+        assert_eq!(cfg.max_connections, 256);
+        assert_eq!(cfg.handshake_timeout_secs, 15);
+        assert_eq!(cfg.connect_timeout_secs, 20);
+        assert_eq!(cfg.connect_attempt_timeout_secs, 5);
+        assert_eq!(cfg.shutdown_drain_timeout_secs, 3);
+    }
+
+    #[test]
+    fn from_ini_str_rejects_zero_or_invalid_limits_and_timeouts() {
+        for key in [
+            "max_connections",
+            "handshake_timeout_secs",
+            "connect_timeout_secs",
+            "connect_attempt_timeout_secs",
+            "shutdown_drain_timeout_secs",
+        ] {
+            for bad in ["0", "-1", "abc"] {
+                let ini = format!("[config]\n{key} = {bad}\n");
+                let err = Config::from_ini_str(&ini).unwrap_err();
+                assert!(
+                    err.contains(key),
+                    "expected error '{err}' to mention '{key}' for value '{bad}'"
+                );
+            }
+        }
     }
 }

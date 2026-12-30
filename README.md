@@ -18,4 +18,10 @@ port = 1080
 # Optional: set both to require RFC 1929 username/password authentication (0x02)
 # username = alice
 # password = secret
+# Optional: connection limit and timeouts (defaults shown)
+max_connections = 1024
+handshake_timeout_secs = 30
+connect_timeout_secs = 30
+connect_attempt_timeout_secs = 10
+shutdown_drain_timeout_secs = 5
 ```
