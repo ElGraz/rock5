@@ -368,3 +368,123 @@ async fn proxy_with_user_pass_auth_relays_traffic_and_rejects_bad_auth() {
     let _ = shutdown_tx.send(());
     proxy_handle.await.unwrap().unwrap();
 }
+
+async fn start_proxy_with_options(
+    options: socks5::ServerOptions,
+) -> (
+    SocketAddr,
+    oneshot::Sender<()>,
+    tokio::task::JoinHandle<tokio::io::Result<()>>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = oneshot::channel::<()>();
+    let handle = tokio::spawn(async move {
+        socks5::run_server_with_options(listener, options, async {
+            let _ = rx.await;
+        })
+        .await
+    });
+    (addr, tx, handle)
+}
+
+#[tokio::test]
+async fn proxy_enforces_max_connections_limit() {
+    let options = socks5::ServerOptions {
+        max_connections: 1,
+        ..socks5::ServerOptions::default()
+    };
+    let (proxy_addr, shutdown_tx, proxy_handle) = start_proxy_with_options(options).await;
+    let echo_addr = start_echo_server("127.0.0.1:0").await.unwrap();
+
+    // First client holds the single connection slot.
+    let mut client1 = TcpStream::connect(proxy_addr).await.unwrap();
+    socks5_handshake(&mut client1).await;
+    let mut req = vec![SOCKS_VERSION, CMD_CONNECT, RSV, ATYP_IPV4];
+    req.extend_from_slice(&Ipv4Addr::LOCALHOST.octets());
+    req.extend_from_slice(&echo_addr.port().to_be_bytes());
+    client1.write_all(&req).await.unwrap();
+    let (rep, _, _) = read_socks5_reply(&mut client1).await;
+    assert_eq!(rep, REP_SUCCEEDED);
+
+    // Second client should be dropped immediately (EOF or TCP RST if client wrote unread bytes).
+    let mut client2 = TcpStream::connect(proxy_addr).await.unwrap();
+    client2
+        .write_all(&[SOCKS_VERSION, 0x01, NO_AUTHENTICATION_REQUIRED])
+        .await
+        .unwrap();
+    let mut buf = [0u8; 2];
+    match client2.read(&mut buf).await {
+        Ok(0) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+        other => panic!("expected dropped connection when max_connections=1, got {other:?}"),
+    }
+
+    // Releasing the first client frees the slot for a new connection.
+    drop(client1);
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    let mut client3 = TcpStream::connect(proxy_addr).await.unwrap();
+    socks5_handshake(&mut client3).await;
+
+    drop(client3);
+    let _ = shutdown_tx.send(());
+    proxy_handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn proxy_enforces_handshake_timeout() {
+    let options = socks5::ServerOptions {
+        handshake_timeout: std::time::Duration::from_millis(100),
+        ..socks5::ServerOptions::default()
+    };
+    let (proxy_addr, shutdown_tx, proxy_handle) = start_proxy_with_options(options).await;
+
+    // Connect and stay silent; server should close the connection after handshake_timeout.
+    let mut idle_client = TcpStream::connect(proxy_addr).await.unwrap();
+    let mut buf = [0u8; 1];
+    let res = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        idle_client.read(&mut buf),
+    )
+    .await
+    .expect("server did not close idle client in time")
+    .unwrap();
+    assert_eq!(res, 0);
+
+    let _ = shutdown_tx.send(());
+    proxy_handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn proxy_drains_active_connection_on_shutdown() {
+    let options = socks5::ServerOptions {
+        shutdown_drain_timeout: std::time::Duration::from_secs(2),
+        ..socks5::ServerOptions::default()
+    };
+    let (proxy_addr, shutdown_tx, proxy_handle) = start_proxy_with_options(options).await;
+    let echo_addr = start_echo_server("127.0.0.1:0").await.unwrap();
+
+    let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+    socks5_handshake(&mut client).await;
+    let mut req = vec![SOCKS_VERSION, CMD_CONNECT, RSV, ATYP_IPV4];
+    req.extend_from_slice(&Ipv4Addr::LOCALHOST.octets());
+    req.extend_from_slice(&echo_addr.port().to_be_bytes());
+    client.write_all(&req).await.unwrap();
+    let (rep, _, _) = read_socks5_reply(&mut client).await;
+    assert_eq!(rep, REP_SUCCEEDED);
+
+    // Trigger shutdown while the connection is active.
+    let _ = shutdown_tx.send(());
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    // Active connection should still complete its exchange during drain.
+    let payload = b"drained cleanly!";
+    client.write_all(payload).await.unwrap();
+    let mut echoed = vec![0u8; payload.len()];
+    client.read_exact(&mut echoed).await.unwrap();
+    assert_eq!(&echoed, payload);
+
+    drop(client);
+    proxy_handle.await.unwrap().unwrap();
+}

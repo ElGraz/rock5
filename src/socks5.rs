@@ -6,6 +6,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{self, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 
 pub const SOCKS_VERSION: u8 = 0x05;
 pub const NO_AUTHENTICATION_REQUIRED: u8 = 0x00;
@@ -35,10 +37,37 @@ pub const REP_TTL_EXPIRED: u8 = 0x06;
 pub const REP_COMMAND_NOT_SUPPORTED: u8 = 0x07;
 pub const REP_ADDRESS_TYPE_NOT_SUPPORTED: u8 = 0x08;
 
+pub const DEFAULT_MAX_CONNECTIONS: usize = 1024;
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+pub const CONNECT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
+pub const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 const UNSPECIFIED_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+
+/// Runtime settings for the SOCKS5 proxy server.
+#[derive(Debug, Clone)]
+pub struct ServerOptions {
+    pub creds: Option<Arc<Credentials>>,
+    pub max_connections: usize,
+    pub handshake_timeout: Duration,
+    pub connect_timeout: Duration,
+    pub connect_attempt_timeout: Duration,
+    pub shutdown_drain_timeout: Duration,
+}
+
+impl Default for ServerOptions {
+    fn default() -> Self {
+        Self {
+            creds: None,
+            max_connections: DEFAULT_MAX_CONNECTIONS,
+            handshake_timeout: HANDSHAKE_TIMEOUT,
+            connect_timeout: CONNECT_TIMEOUT,
+            connect_attempt_timeout: CONNECT_ATTEMPT_TIMEOUT,
+            shutdown_drain_timeout: SHUTDOWN_DRAIN_TIMEOUT,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TargetAddr {
@@ -123,9 +152,9 @@ where
     stream.read_exact(&mut ver_and_ulen).await?;
 
     if ver_and_ulen[0] != AUTH_SUBNEG_VERSION {
-        stream
+        let _ = stream
             .write_all(&[AUTH_SUBNEG_VERSION, AUTH_STATUS_FAILURE])
-            .await?;
+            .await;
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
@@ -137,9 +166,9 @@ where
 
     let ulen = ver_and_ulen[1] as usize;
     if ulen == 0 {
-        stream
+        let _ = stream
             .write_all(&[AUTH_SUBNEG_VERSION, AUTH_STATUS_FAILURE])
-            .await?;
+            .await;
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "Empty username in auth request",
@@ -153,9 +182,9 @@ where
     stream.read_exact(&mut plen_buf).await?;
     let plen = plen_buf[0] as usize;
     if plen == 0 {
-        stream
+        let _ = stream
             .write_all(&[AUTH_SUBNEG_VERSION, AUTH_STATUS_FAILURE])
-            .await?;
+            .await;
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "Empty password in auth request",
@@ -176,9 +205,9 @@ where
             .await?;
         Ok(())
     } else {
-        stream
+        let _ = stream
             .write_all(&[AUTH_SUBNEG_VERSION, AUTH_STATUS_FAILURE])
-            .await?;
+            .await;
         Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "Invalid username or password",
@@ -233,9 +262,9 @@ where
 
     if let Some(expected_creds) = creds {
         if !methods_buf.contains(&USERNAME_PASSWORD_AUTH) {
-            stream
+            let _ = stream
                 .write_all(&[SOCKS_VERSION, NO_ACCEPTABLE_METHODS])
-                .await?;
+                .await;
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "Client does not support username/password authentication",
@@ -248,9 +277,9 @@ where
         authenticate_user_pass(stream, expected_creds).await
     } else {
         if !methods_buf.contains(&NO_AUTHENTICATION_REQUIRED) {
-            stream
+            let _ = stream
                 .write_all(&[SOCKS_VERSION, NO_ACCEPTABLE_METHODS])
-                .await?;
+                .await;
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "No supported authentication method",
@@ -292,7 +321,7 @@ where
     }
 
     if request_header[1] != CMD_CONNECT {
-        send_reply(stream, REP_COMMAND_NOT_SUPPORTED, UNSPECIFIED_ADDR).await?;
+        let _ = send_reply(stream, REP_COMMAND_NOT_SUPPORTED, UNSPECIFIED_ADDR).await;
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             format!("Unsupported command: {}", request_header[1]),
@@ -311,7 +340,7 @@ where
             stream.read_exact(&mut len_buf).await?;
             let len = len_buf[0] as usize;
             if len == 0 {
-                send_reply(stream, REP_GENERAL_FAILURE, UNSPECIFIED_ADDR).await?;
+                let _ = send_reply(stream, REP_GENERAL_FAILURE, UNSPECIFIED_ADDR).await;
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "Empty domain name",
@@ -325,7 +354,7 @@ where
             match domain {
                 Ok(d) => TargetAddr::Domain(d),
                 Err(e) => {
-                    send_reply(stream, REP_GENERAL_FAILURE, UNSPECIFIED_ADDR).await?;
+                    let _ = send_reply(stream, REP_GENERAL_FAILURE, UNSPECIFIED_ADDR).await;
                     return Err(e);
                 }
             }
@@ -336,7 +365,7 @@ where
             TargetAddr::Ip(IpAddr::V6(Ipv6Addr::from(addr_buf)))
         }
         _ => {
-            send_reply(stream, REP_ADDRESS_TYPE_NOT_SUPPORTED, UNSPECIFIED_ADDR).await?;
+            let _ = send_reply(stream, REP_ADDRESS_TYPE_NOT_SUPPORTED, UNSPECIFIED_ADDR).await;
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("Unsupported address type: {atyp}"),
@@ -363,10 +392,28 @@ pub fn io_error_to_reply_code(err: &io::Error) -> u8 {
     }
 }
 
-/// Stage 3: Connect to the requested target address, trying all resolved IPs for domain names.
+/// Stage 3: Connect to the requested target address using the default per-attempt timeout.
 pub async fn connect_target(req: &Socks5Request) -> io::Result<TcpStream> {
+    connect_target_with_timeout(req, CONNECT_ATTEMPT_TIMEOUT).await
+}
+
+/// Stage 3: Connect to the requested target address, applying `attempt_timeout` to each resolved IP.
+pub async fn connect_target_with_timeout(
+    req: &Socks5Request,
+    attempt_timeout: Duration,
+) -> io::Result<TcpStream> {
     match &req.addr {
-        TargetAddr::Ip(ip) => TcpStream::connect(SocketAddr::new(*ip, req.port)).await,
+        TargetAddr::Ip(ip) => {
+            let addr = SocketAddr::new(*ip, req.port);
+            tokio::time::timeout(attempt_timeout, TcpStream::connect(addr))
+                .await
+                .map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("Connect attempt to {addr} timed out"),
+                    )
+                })?
+        }
         TargetAddr::Domain(domain) => {
             let addrs = tokio::net::lookup_host((domain.as_str(), req.port))
                 .await
@@ -374,9 +421,15 @@ pub async fn connect_target(req: &Socks5Request) -> io::Result<TcpStream> {
 
             let mut last_err = None;
             for addr in addrs {
-                match TcpStream::connect(addr).await {
-                    Ok(stream) => return Ok(stream),
-                    Err(e) => last_err = Some(e),
+                match tokio::time::timeout(attempt_timeout, TcpStream::connect(addr)).await {
+                    Ok(Ok(stream)) => return Ok(stream),
+                    Ok(Err(e)) => last_err = Some(e),
+                    Err(_) => {
+                        last_err = Some(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            format!("Connect attempt to {addr} timed out"),
+                        ));
+                    }
                 }
             }
 
@@ -421,19 +474,34 @@ where
     Ok(())
 }
 
-/// Handles a single SOCKS5 client connection end-to-end with no authentication.
+/// Handles a single SOCKS5 client connection end-to-end with default options.
 pub async fn handle_client(client_stream: TcpStream, client_addr: SocketAddr) -> io::Result<()> {
-    handle_client_with_auth(client_stream, client_addr, None).await
+    handle_client_with_options(client_stream, client_addr, &ServerOptions::default()).await
 }
 
 /// Handles a single SOCKS5 client connection end-to-end with optional RFC 1929 auth.
 pub async fn handle_client_with_auth(
-    mut client_stream: TcpStream,
+    client_stream: TcpStream,
     client_addr: SocketAddr,
     creds: Option<&Credentials>,
 ) -> io::Result<()> {
-    let req = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
-        negotiate_auth_with_creds(&mut client_stream, creds).await?;
+    let options = ServerOptions {
+        creds: creds.cloned().map(Arc::new),
+        ..ServerOptions::default()
+    };
+    handle_client_with_options(client_stream, client_addr, &options).await
+}
+
+/// Handles a single SOCKS5 client connection end-to-end using the provided [`ServerOptions`].
+pub async fn handle_client_with_options(
+    mut client_stream: TcpStream,
+    client_addr: SocketAddr,
+    options: &ServerOptions,
+) -> io::Result<()> {
+    let _ = client_stream.set_nodelay(true);
+
+    let req = tokio::time::timeout(options.handshake_timeout, async {
+        negotiate_auth_with_creds(&mut client_stream, options.creds.as_deref()).await?;
         read_request(&mut client_stream).await
     })
     .await
@@ -441,7 +509,11 @@ pub async fn handle_client_with_auth(
 
     println!("Client {client_addr} requested connection to {req}");
 
-    let connect_res = tokio::time::timeout(CONNECT_TIMEOUT, connect_target(&req)).await;
+    let connect_res = tokio::time::timeout(
+        options.connect_timeout,
+        connect_target_with_timeout(&req, options.connect_attempt_timeout),
+    )
+    .await;
     let mut target_stream = match connect_res {
         Ok(Ok(stream)) => stream,
         Ok(Err(e)) => {
@@ -461,6 +533,8 @@ pub async fn handle_client_with_auth(
         }
     };
 
+    let _ = target_stream.set_nodelay(true);
+
     let bind_addr = target_stream.local_addr()?;
     send_reply(&mut client_stream, REP_SUCCEEDED, bind_addr).await?;
     println!("Relaying data between {client_addr} and {req}");
@@ -479,12 +553,12 @@ pub async fn handle_client_with_auth(
     Ok(())
 }
 
-/// Runs the SOCKS5 accept loop with no authentication until `shutdown` resolves.
+/// Runs the SOCKS5 accept loop with default options until `shutdown` resolves.
 pub async fn run_server<F>(listener: TcpListener, shutdown: F) -> io::Result<()>
 where
     F: Future<Output = ()>,
 {
-    run_server_with_auth(listener, None, shutdown).await
+    run_server_with_options(listener, ServerOptions::default(), shutdown).await
 }
 
 /// Runs the SOCKS5 accept loop with optional RFC 1929 auth until `shutdown` resolves.
@@ -496,24 +570,59 @@ pub async fn run_server_with_auth<F>(
 where
     F: Future<Output = ()>,
 {
+    let options = ServerOptions {
+        creds,
+        ..ServerOptions::default()
+    };
+    run_server_with_options(listener, options, shutdown).await
+}
+
+/// Runs the SOCKS5 accept loop with configurable connection limit, timeouts, and graceful drain.
+pub async fn run_server_with_options<F>(
+    listener: TcpListener,
+    options: ServerOptions,
+    shutdown: F,
+) -> io::Result<()>
+where
+    F: Future<Output = ()>,
+{
+    let options = Arc::new(options);
+    let max_conns = options.max_connections.max(1);
+    let semaphore = Arc::new(Semaphore::new(max_conns));
+    let mut tasks = JoinSet::new();
+
     tokio::pin!(shutdown);
 
     loop {
+        while tasks.try_join_next().is_some() {}
+
         tokio::select! {
             _ = &mut shutdown => {
                 println!("Shutting down.");
-                return Ok(());
+                break;
             }
             accept_res = listener.accept() => {
                 match accept_res {
                     Ok((client_stream, client_addr)) => {
+                        let permit = match semaphore.clone().try_acquire_owned() {
+                            Ok(permit) => permit,
+                            Err(_) => {
+                                eprintln!(
+                                    "Max connections ({max_conns}) reached, dropping connection from {client_addr}"
+                                );
+                                drop(client_stream);
+                                continue;
+                            }
+                        };
+
                         println!(" -> Accepted connection from: {client_addr}");
-                        let creds = creds.clone();
-                        tokio::spawn(async move {
-                            if let Err(e) = handle_client_with_auth(
+                        let task_options = options.clone();
+                        tasks.spawn(async move {
+                            let _permit = permit;
+                            if let Err(e) = handle_client_with_options(
                                 client_stream,
                                 client_addr,
-                                creds.as_deref(),
+                                &task_options,
                             )
                             .await
                             {
@@ -529,6 +638,26 @@ where
             }
         }
     }
+
+    if !tasks.is_empty() {
+        let active = tasks.len();
+        println!(
+            "Waiting up to {:?} for {active} active connection(s) to drain...",
+            options.shutdown_drain_timeout
+        );
+        let drain_result = tokio::time::timeout(options.shutdown_drain_timeout, async {
+            while tasks.join_next().await.is_some() {}
+        })
+        .await;
+        if drain_result.is_err() {
+            let remaining = tasks.len();
+            eprintln!("Drain timeout reached, aborting {remaining} remaining connection(s)");
+            tasks.abort_all();
+            while tasks.join_next().await.is_some() {}
+        }
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]
