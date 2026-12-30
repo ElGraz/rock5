@@ -13,6 +13,8 @@ pub const DEFAULT_PORT: u16 = 1080;
 pub struct Config {
     pub host: String,
     pub port: u16,
+    pub username: Option<String>,
+    pub password: Option<String>,
 }
 
 impl Default for Config {
@@ -20,6 +22,8 @@ impl Default for Config {
         Self {
             host: DEFAULT_HOST.to_string(),
             port: DEFAULT_PORT,
+            username: None,
+            password: None,
         }
     }
 }
@@ -29,7 +33,19 @@ impl Config {
         Self {
             host: host.into(),
             port,
+            username: None,
+            password: None,
         }
+    }
+
+    pub fn with_credentials(
+        mut self,
+        username: impl Into<String>,
+        password: impl Into<String>,
+    ) -> Self {
+        self.username = Some(username.into());
+        self.password = Some(password.into());
+        self
     }
 
     pub fn get_host_str(&self) -> String {
@@ -65,6 +81,38 @@ impl Config {
                     cfg.host = trimmed.to_string();
                 }
             }
+
+            if let Some(Some(ustr)) = section.get("username") {
+                let trimmed = ustr.trim();
+                if !trimmed.is_empty() {
+                    cfg.username = Some(trimmed.to_string());
+                }
+            }
+
+            if let Some(Some(pwstr)) = section.get("password") {
+                let trimmed = pwstr.trim();
+                if !trimmed.is_empty() {
+                    cfg.password = Some(trimmed.to_string());
+                }
+            }
+        }
+
+        match (&cfg.username, &cfg.password) {
+            (Some(_), None) | (None, Some(_)) => {
+                return Err(
+                    "both 'username' and 'password' must be set in config to enable authentication"
+                        .to_string(),
+                );
+            }
+            (Some(u), Some(p)) => {
+                if u.len() > u8::MAX as usize {
+                    return Err("username exceeds maximum RFC 1929 length of 255 bytes".to_string());
+                }
+                if p.len() > u8::MAX as usize {
+                    return Err("password exceeds maximum RFC 1929 length of 255 bytes".to_string());
+                }
+            }
+            (None, None) => {}
         }
 
         Ok(cfg)
@@ -81,22 +129,16 @@ pub fn default_config_path() -> PathBuf {
     config_dir().unwrap_or_default().join(CFG_PATH)
 }
 
-pub fn get_config() -> Config {
+pub fn get_config() -> Result<Config, String> {
     let cfg_path = default_config_path();
     println!(" -> Trying to read config from {cfg_path:?}");
 
     if !cfg_path.exists() {
         println!(" -> Config file not found, using defaults");
-        return Config::default();
+        return Ok(Config::default());
     }
 
-    match Config::from_path(&cfg_path) {
-        Ok(cfg) => cfg,
-        Err(e) => {
-            eprintln!("invalid config: {e}, falling back to defaults");
-            Config::default()
-        }
-    }
+    Config::from_path(&cfg_path)
 }
 
 #[cfg(test)]
@@ -187,5 +229,38 @@ mod tests {
         let _ = std::fs::remove_file(&path);
 
         assert_eq!(cfg, Config::new("127.0.0.1", 1099));
+    }
+
+    #[test]
+    fn from_ini_str_parses_credentials() {
+        let ini = "[config]\nhost = 127.0.0.1\nport = 1080\nusername = alice\npassword = secret\n";
+        let cfg = Config::from_ini_str(ini).unwrap();
+        assert_eq!(
+            cfg,
+            Config::new("127.0.0.1", 1080).with_credentials("alice", "secret")
+        );
+    }
+
+    #[test]
+    fn from_ini_str_rejects_partial_credentials() {
+        let err_user_only = Config::from_ini_str("[config]\nusername = alice\n").unwrap_err();
+        assert!(err_user_only.contains("username"));
+        assert!(err_user_only.contains("password"));
+
+        let err_pass_only = Config::from_ini_str("[config]\npassword = secret\n").unwrap_err();
+        assert!(err_pass_only.contains("username"));
+        assert!(err_pass_only.contains("password"));
+    }
+
+    #[test]
+    fn from_ini_str_rejects_overlong_credentials() {
+        let long_val = "a".repeat(256);
+        let ini_user = format!("[config]\nusername = {long_val}\npassword = ok\n");
+        let err = Config::from_ini_str(&ini_user).unwrap_err();
+        assert!(err.contains("255"));
+
+        let ini_pass = format!("[config]\nusername = ok\npassword = {long_val}\n");
+        let err = Config::from_ini_str(&ini_pass).unwrap_err();
+        assert!(err.contains("255"));
     }
 }
